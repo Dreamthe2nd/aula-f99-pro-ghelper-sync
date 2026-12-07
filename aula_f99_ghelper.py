@@ -252,7 +252,7 @@ class AulaF99Keyboard:
         r = max(0, min(255, int(rgb[0])))
         g = max(0, min(255, int(rgb[1])))
         b = max(0, min(255, int(rgb[2])))
-        lb = max(1, min(6, int(lightbar_speed))) if self.mode == "wired" else 1
+        lb = max(1, min(6, int(lightbar_speed)))
         state = (r, g, b, lb)
 
         threshold = WIRED_RGB_THRESHOLD if self.mode == "wired" else WIRELESS_RGB_THRESHOLD
@@ -270,6 +270,12 @@ class AulaF99Keyboard:
         if self.mode == "wired":
             self._send_wired_0x08(r, g, b, lb)
         else:
+            # On heavy bass drops over 2.4GHz, send 1-chunk sub=0x4 volatile lightbar speed+brightness boost
+            if lb >= 4:
+                pkt = [REPORT_ID, CMD_LIVE_RGB, 0x01, 0x00, 0x45, r, g, b, 0x01, ALL_LED_INDICES[0]] + [0x00] * 9
+                pkt.append(sum(pkt) & 0xFF)
+                self._dev.write(pkt)
+                time.sleep(INTER_PACKET_DELAY_S)
             if (r, g, b) == (0, 0, 0):
                 payload = bytes((0, 0, 0, 1, ALL_LED_INDICES[0]))
             else:

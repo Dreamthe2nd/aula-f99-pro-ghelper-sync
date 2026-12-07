@@ -10,7 +10,7 @@ Hardware-verified reverse-engineering notes for the **AULA F99 Pro** (Sinowealth
 |---|---|---|---|
 | **Live 99-key RGB streaming** | `cmd = 0x08`, 520-byte Feature Report (< 2 ms, **30+ FPS**) | `cmd = 0x88`, chunked 20-byte Output Report (4 ms/chunk, **20 FPS** RF-safe) | **No** (RAM-only) |
 | **Per-LED lightbar RGB** | Not exposed in `0x08` slots `0..125` or trailing bytes `378..511` | Not exposed in `0x88` slots `0..255` or `sub = 0x1..0x5` | N/A |
-| **Volatile lightbar animation speed** | **`buf[7] = 0x01..0x06`** inside `cmd = 0x08` scales onboard lightbar pulse speed (`1x` → `2x` → rapid pulse) | Not triggered via `cmd = 0x88` (`sub = 0x2` blacks out keys only) | **No** (RAM-only) |
+| **Volatile lightbar animation speed** | **`buf[7] = 0x01..0x06`** inside `cmd = 0x08` scales onboard lightbar pulse speed (`1x` → `2x` → rapid pulse) | **`sub = 0x4` / `0x7..0xF`** (`byte 4` high nibble inside `cmd = 0x88`) triggers **2× lightbar pulse speed + much brighter flash** in volatile RAM! (`sub = 0x2` blacks out keys only) | **No** (RAM-only) |
 | **Persistent lightbar mode/color** | `cmd = 0x04` (128-byte config page, offsets `0x1C..0x1F`) | `cmd = 0x04` (10 × 20-byte chunks, ~306 ms, offsets `0x1C..0x1F`) | **Yes** (EEPROM/Flash) |
 
 ---
@@ -65,8 +65,8 @@ byte 19    = sum(bytes[0..18]) & 0xFF
 Tested safely strictly inside RAM-only `cmd = 0x88`:
 - `sub = 0x1` (`0x10 | len`): Normal volatile key RGB update.
 - `sub = 0x2` (`0x20 | len`): Turns **all keys OFF** (volatile blackout/clear), leaving the lightbar unchanged.
-- `sub = 0x3, 0x4, 0x5`: Ignored; no effect on keys or lightbar.
-- High LED indices `140..255` (and unused slots `0..139` outside the 99 keys): No effect on the lightbar.
+- `sub = 0x4` and **`sub = 0x7..0xF`** (`0x40..0xF0 | len`): Accelerates the onboard lightbar animation to **~2× speed and noticeably brighter flash** in volatile RAM (zero flash wear)! Used in `aula_f99_ghelper.py` as a 1-chunk bass-drop lightbar boost over 2.4GHz wireless.
+- High LED indices `140..255`: Slight animation speedup when written past the 126-slot key buffer; `sub = 0x4` achieves the same speedup + brightness boost cleanly in a single 20-byte packet.
 
 ---
 

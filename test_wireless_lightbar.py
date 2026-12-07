@@ -90,12 +90,71 @@ def run_sweep():
         dev.close()
 
 
+def run_isolate():
+    """Isolate whether wireless lightbar speedup came from sub=4/5/6 OR indices 140..255."""
+    dev = open_dongle()
+    try:
+        steps = [
+            ("1 (sub=0x4 ONLY)", 4, bytes([0, 80, 0, 1, 7]), 7),
+            ("2 (sub=0x5 ONLY)", 5, bytes([0, 80, 0, 1, 13]), 13),
+            ("3 (sub=0x6 ONLY)", 6, bytes([0, 80, 0, 1, 19]), 19),
+            (
+                "4 (sub=0x1, indices 140..255 WHITE ONLY)",
+                1,
+                bytes([0, 80, 0, 1, 25]) + bytes([255, 255, 255, 116] + list(range(140, 256))),
+                25,
+            ),
+        ]
+        for label, sub, payload, key_idx in steps:
+            print(label, flush=True)
+            if sub != 1:
+                send_88(dev, bytes([0, 80, 0, 1, key_idx]), sub=1)
+                time.sleep(0.05)
+            send_88(dev, payload, sub=sub)
+            time.sleep(3.0)
+
+        send_88(dev, bytes([255, 255, 255, len(ALL_LED_INDICES)]) + ALL_LED_BYTES, sub=1)
+        print("Done - restored WHITE.")
+    finally:
+        dev.close()
+
+
+def run_high_sub():
+    """Safely sweep sub=0x7..0xF strictly inside RAM-only cmd=0x88 (keys 1..9 dim green)."""
+    dev = open_dongle()
+    try:
+        # Top number row keys 1..9 LED indices
+        key_indices = [7, 13, 19, 25, 31, 37, 43, 49, 55]
+        for idx, sub in enumerate(range(0x7, 0x10)):
+            k_idx = key_indices[idx]
+            print(f"Key {idx + 1}: sub={sub:#04x}", flush=True)
+            send_88(dev, bytes([0, 80, 0, 1, k_idx]), sub=1)
+            time.sleep(0.05)
+            rx = send_88(dev, bytes([0, 80, 0, 1, k_idx]), sub=sub)
+            if rx:
+                print("  RX:", [[hex(x) for x in r] for r in rx], flush=True)
+            time.sleep(2.0)
+
+        send_88(dev, bytes([255, 255, 255, len(ALL_LED_INDICES)]) + ALL_LED_BYTES, sub=1)
+        print("Done - restored WHITE.")
+    finally:
+        dev.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sweep", action="store_true")
+    parser.add_argument("--isolate", action="store_true")
+    parser.add_argument("--high-sub", action="store_true")
     args = parser.parse_args()
     if args.sweep:
         run_sweep()
+        return
+    if args.isolate:
+        run_isolate()
+        return
+    if args.high_sub:
+        run_high_sub()
         return
 
     dev = open_dongle()
