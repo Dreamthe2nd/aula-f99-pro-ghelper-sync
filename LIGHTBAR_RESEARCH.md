@@ -68,6 +68,22 @@ Tested safely strictly inside RAM-only `cmd = 0x88`:
 - `sub = 0x4` and **`sub = 0x7..0xF`** (`0x40..0xF0 | len`): Accelerates the onboard lightbar animation to **~2× speed and noticeably brighter flash** in volatile RAM (zero flash wear)! Used in `aula_f99_ghelper.py` as a 1-chunk bass-drop lightbar boost over 2.4GHz wireless.
 - High LED indices `140..255`: Slight animation speedup when written past the 126-slot key buffer; `sub = 0x4` achieves the same speedup + brightness boost cleanly in a single 20-byte packet.
 
+### Hardware-Verified 2.4GHz Read Command Table (`0x05` & `0x40..0x4F`)
+Scanned read-only (`op = 0`, `len = 0`) on `0x3554:0xFA09` `UP = 0xFF02`:
+
+| Command | Packets | Payload Size | Verified Contents |
+|---|---|---|---|
+| `0x05` | 1 | 10 B | Device identity (`03 00 00 00 01 58 ...` = AULA F99 Pro) |
+| `0x41` | 36 | 504 B | Keymap (126 × 4-byte HID usage entries) |
+| `0x42` | 27 | 378 B | Per-key static RGB table (3 × 126 color planes) |
+| `0x43` | 37 | 512 B | Macro page 0 / reserved (all `0x00` by default) |
+| `0x44` | 10 | 128 B | Persistent Config Page (`5A A5` tail, lightbar at `0x1C..0x1F`) |
+| `0x49` | 35 | 490 B | **Effect Color Palette** (starts with `FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF FFFFFF` — 23 effects × 7 RGB colors + 7-byte tail) |
+| `0x4A` | 1 | 2 B | Battery level & flags (`0x64 0x01` = 100%) |
+| `0x40, 0x45..0x48, 0x4B..0x4F` | — | — | No reply |
+
+> Use `python diff_config.py` (100% read-only) while pressing `Fn` shortcuts to map any remaining unknown bytes in the 128-byte `0x44`/`0x84` config page with zero flash writes.
+
 ---
 
 ## 4. Persistent Config Page (`0x44` / `0x84` Read, `0x04` Write) & OEM Driver Disassembly

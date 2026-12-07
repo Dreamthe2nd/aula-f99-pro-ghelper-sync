@@ -141,11 +141,53 @@ def run_high_sub():
         dev.close()
 
 
+def run_probe_sub4():
+    """Test zero-payload sub=0x4 (byte4=0x40), byte5 sweep, and log RX replies across sub=0..F."""
+    dev = open_dongle()
+    dev.set_nonblocking(False)
+    try:
+        print("1) Logging RX replies for zero-payload sub=0x0..0xF (byte4=sub<<4):")
+        for sub in range(0x10):
+            while dev.read(20, timeout_ms=10):
+                pass
+            pkt = [0x13, 0x88, 0x01, 0x00, (sub << 4) | 0x00] + [0x00] * 14
+            pkt.append(sum(pkt) & 0xFF)
+            dev.write(pkt)
+            rx = dev.read(20, timeout_ms=80)
+            if rx:
+                print(f"  sub={sub:#04x} RX: {[hex(x) for x in rx]}")
+        print("   (any unlisted sub returned no RX packet)\n")
+
+        print("2) Visual sweep of sub=0x4: Key 1=zero-payload (0x40), Keys 2..7=byte5 in [0x00,0x01,0x04,0x10,0x40,0xFF]")
+        tests = [
+            ("Key 1: byte4=0x40 (zero payload)", 7, b""),
+            ("Key 2: byte4=0x41, byte5=0x00", 13, bytes([0x00])),
+            ("Key 3: byte4=0x41, byte5=0x01", 19, bytes([0x01])),
+            ("Key 4: byte4=0x41, byte5=0x04", 25, bytes([0x04])),
+            ("Key 5: byte4=0x41, byte5=0x10", 31, bytes([0x10])),
+            ("Key 6: byte4=0x41, byte5=0x40", 37, bytes([0x40])),
+            ("Key 7: byte4=0x41, byte5=0xFF", 43, bytes([0xFF])),
+        ]
+        dev.set_nonblocking(True)
+        for label, k_idx, data in tests:
+            print(" ", label, flush=True)
+            send_88(dev, bytes([0, 80, 0, 1, k_idx]), sub=1)
+            time.sleep(0.05)
+            send_88(dev, data, sub=4)
+            time.sleep(2.5)
+
+        send_88(dev, bytes([255, 255, 255, len(ALL_LED_INDICES)]) + ALL_LED_BYTES, sub=1)
+        print("Done - restored WHITE.")
+    finally:
+        dev.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--isolate", action="store_true")
     parser.add_argument("--high-sub", action="store_true")
+    parser.add_argument("--probe-sub4", action="store_true")
     args = parser.parse_args()
     if args.sweep:
         run_sweep()
@@ -155,6 +197,9 @@ def main():
         return
     if args.high_sub:
         run_high_sub()
+        return
+    if args.probe_sub4:
+        run_probe_sub4()
         return
 
     dev = open_dongle()
