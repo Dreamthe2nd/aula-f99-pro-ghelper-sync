@@ -1,0 +1,5 @@
+hidapi>=0.14.0
+numpy>=1.26.0
+pyaudiowpatch>=0.2.12
+pycaw>=20240210
+comtypes>=1.4.0
