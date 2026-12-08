@@ -65,24 +65,33 @@ byte 19    = sum(bytes[0..18]) & 0xFF
 Tested safely strictly inside RAM-only `cmd = 0x88`:
 - `sub = 0x1` (`0x10 | len`): Normal volatile key RGB update.
 - `sub = 0x2` (`0x20 | len`): Turns **all keys OFF** (volatile blackout/clear), leaving the lightbar unchanged.
-- `sub = 0x4` and **`sub = 0x7..0xF`** (`0x40..0xF0 | len`): Accelerates the onboard lightbar animation to **~2× speed and noticeably brighter flash** in volatile RAM (zero flash wear)! Used in `aula_f99_ghelper.py` as a 1-chunk bass-drop lightbar boost over 2.4GHz wireless.
-- High LED indices `140..255`: Slight animation speedup when written past the 126-slot key buffer; `sub = 0x4` achieves the same speedup + brightness boost cleanly in a single 20-byte packet.
+- `sub = 0x4` and **`sub = 0x7..0xF`** (`0x40..0xF0 | len`): Accelerates the onboard lightbar animation to **~2× speed and noticeably brighter flash** in volatile RAM (zero flash wear)! Used in `aula_f99_ghelper.py` as a cooldown-gated (`>= 250 ms`) 1-chunk bass-drop lightbar boost over 2.4GHz wireless.
+- **Safety warning (indices `>= 126`)**: Writing out-of-bounds LED indices (`140..255`) inside `cmd = 0x88` bypasses the 126-slot LED buffer and can corrupt adjacent 8051 XDATA variables — never write indices `>= 126` (stick to `sub = 0x4` with in-bounds indices `0..125`).
 
-### Hardware-Verified 2.4GHz Read Command Table (`0x05` & `0x40..0x4F`)
-Scanned read-only (`op = 0`, `len = 0`) on `0x3554:0xFA09` `UP = 0xFF02`:
+### Hardware-Verified 2.4GHz Read Command Table (`0x05`, `0x0A`, `0x40..0x4F`, & `UP=0xFF04`)
+Scanned read-only (`op = 0`, `len = 0`) on `0x3554:0xFA09`:
 
-| Command | Packets | Payload Size | Verified Contents |
+| Command / Interface | Packets | Payload Size | Verified Contents |
 |---|---|---|---|
-| `0x05` | 1 | 10 B | Device identity (`03 00 00 00 01 58 ...` = AULA F99 Pro) |
-| `0x41` | 36 | 504 B | Keymap (126 × 4-byte HID usage entries) |
-| `0x42` | 27 | 378 B | Per-key static RGB table (3 × 126 color planes) |
-| `0x43` | 37 | 512 B | Macro page 0 / reserved (all `0x00` by default) |
-| `0x44` | 10 | 128 B | Persistent Config Page (`5A A5` tail, lightbar at `0x1C..0x1F`) |
-| `0x49` | 35 | 490 B | **Effect Color Palette** (starts with `FF0000 00FF00 0000FF FFFF00 FF00FF 00FFFF FFFFFF` — 23 effects × 7 RGB colors + 7-byte tail) |
-| `0x4A` | 1 | 2 B | Battery level & flags (`0x64 0x01` = 100%) |
+| `0x05` (`UP=0xFF02`) | 1 | 10 B | Device identity (`03 00 00 00 01 58 01 00 00 00` = AULA F99 Pro + online flag) |
+| `0x0A` (`UP=0xFF02`, async) | 1 | 4 B | **Unsolicited wake/status push** (`05 64 01 00` = online + `0x64` 100% battery + flag) |
+| `0x41` (`UP=0xFF02`) | 36 | 504 B | Multi-layer keymap (`sub=0/1/2` = Base / `FN1` / `FN2`, 104/126 non-empty slots incl. slot `108` Wheel/Knob + 4 extra slots) |
+| `0x42` (`UP=0xFF02`) | 27 | 378 B | Per-key static RGB table (3 × 126 color planes; default 9-key `GaoshouKey1` gaming preset) |
+| `0x43` (`UP=0xFF02`) | 37 | 512 B | Macro page 0 / reserved (all `0x00` by default) |
+| `0x44` (`UP=0xFF02`) | 10 | 128 B | Persistent Config Page (`5A A5` tail; `0x18` sleep timer `SleepHW`, `0x1A` knob mode, `0x1C..0x1F` lightbar, `0x3A..0x73` 29×2B effect table) |
+| `0x49` (`UP=0xFF02`) | 35 | 490 B | **Effect Color Palette** (23 effects × 7 RGB colors + 7-byte device signature tail `03 00 00 00 01 58 01`) |
+| `0x4A` (`UP=0xFF02`) | 1 | 2 B | Battery level & flags (`0x64 0x01` = 100%) |
+| `UP=0xFF04` Feat `0x06` | 1 | 8 B | Undocumented Compx dongle Feature Report (`06 00 02 64 64 64 69 44`; absent from `OemDrv.exe`) |
 | `0x40, 0x45..0x48, 0x4B..0x4F` | — | — | No reply |
 
 > Use `python diff_config.py` (100% read-only) while pressing `Fn` shortcuts to map any remaining unknown bytes in the 128-byte `0x44`/`0x84` config page with zero flash writes.
+
+---
+
+## 5. Future Research Leads (Notes)
+- **8051 Readback Overrun (`0x41` / `0x42`)**: Querying `0x42` right after `0x41 (b4=0x30)` leaks 271 bytes of raw 8051 MCU machine code (including `MOV B, #14; MUL AB` — the 14-byte wireless packetizer), indicating a non-destructive read-only code-dump path to fully map `buf[7]` and `sub=0x4` in firmware.
+- **Per-Key EQ Layout (`audiobar.txt`)**: The OEM driver ships `Dev\kb\F99Pro\ET\audiobar.txt` defining a 13-column × 6-row EQ grid — wired `0x08` can render full 99-key EQ in the same single `< 2 ms` packet, and 2.4GHz `0x88` can pack 4–6 color groups in ~9–11 chunks.
+- **Bluetooth (`bBT=1`) & Async `0x0A` Telemetry**: `OemDrv.exe` (`CDev3632` / `ServiceThread_3632`) shares the same command family for Bluetooth mode and passive `0x0A` battery/wake/sleep events.
 
 ---
 

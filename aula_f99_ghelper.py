@@ -2,10 +2,11 @@
 AULA F99 Pro (Wired USB + 2.4GHz Wireless) & Logitech G102 G-Helper Audio Visualizer
 ------------------------------------------------------------------------------------
 Syncs a single-color G-Helper AudioSpectrum (DominantColor) to:
-  - AULA F99 Pro (Auto-detects Wired USB 0x258A:0x010C via 0x08 RAM stream at 30 FPS
-    with volatile RAM lightbar bass-speed modulation buf[7]=0x01..0x06, OR 2.4GHz
-    wireless dongle 0x3554:0xFA09 via 0x88 at RF-safe 20 FPS)
-  - Logitech G102 LIGHTSYNC (0x046D:0xC092 via HID++ 2.0 feature 0x0E)
+  - AULA F99 Pro (Auto-detects & hot-switches Wired USB 0x258A:0x010C via 0x08 RAM
+    stream at 30 FPS with volatile RAM lightbar bass-speed modulation buf[7]=1..6,
+    OR 2.4GHz wireless dongle 0x3554:0xFA09 via 0x88 at RF-safe 20 FPS with
+    cooldown-gated sub=0x4 lightbar boost)
+  - Logitech G102 LIGHTSYNC (0x046D:0xC092 via HID++ 2.0 feature 0x8071)
 
 Global Hotkeys: Ctrl+Alt+Shift+F12 AND native Calc key (VK_LAUNCH_APP2)
   - Toggle ON : Stream live G-Helper AudioSpectrum
@@ -20,6 +21,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 import threading
@@ -30,12 +32,11 @@ import hid
 import numpy as np
 
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aula_f99_ghelper.log")
-logging.basicConfig(
-    filename=LOG_PATH,
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+_handler = RotatingFileHandler(LOG_PATH, maxBytes=256 * 1024, backupCount=1, encoding="utf-8")
+_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 log = logging.getLogger("aula_f99_ghelper")
+log.setLevel(logging.INFO)
+log.addHandler(_handler)
 
 # ---------------------------------------------------------------------------
 # Hardware & Protocol Constants
@@ -59,16 +60,20 @@ CHUNK_PAYLOAD_SIZE = 14
 INTER_PACKET_DELAY_S = 0.004  # 4.0 ms/chunk (~28 ms/frame; leaves 22 ms free RF airtime)
 WIRELESS_MAX_FPS = 20.0
 WIRELESS_RGB_THRESHOLD = 6
+WIRELESS_BOOST_COOLDOWN_S = 0.25  # Prevent sub=0x4 from exceeding RF airtime budget
 
-# Logitech G102 LIGHTSYNC (HID++ 2.0, RGB Effects feature 0x8071 @ index 0x0E)
+# Logitech G102 LIGHTSYNC (HID++ 2.0, RGB Effects feature 0x8071)
 G102_VID = 0x046D
 G102_PID = 0xC092
 G102_USAGE_PAGE = 0xFF00
 G102_USAGE = 0x0002
-G102_RGB_FEATURE_IDX = 0x0E
+G102_FALLBACK_RGB_FEATURE_IDX = 0x0E
 
 # Per-channel LED color-balance (1.0, 1.0, 1.0 = exact un-tinted G-Helper RGB)
 SPECTRUM_RGB_CALIBRATION = (1.0, 1.0, 1.0)
+
+# Audio silence staleness timeout (WASAPI loopback stops callbacks on pause)
+AUDIO_STALE_TIMEOUT_S = 0.12
 
 # Whitelisted processes whose active audio triggers the visualizer (None = allow all apps)
 WHITELISTED_PROCS: Optional[set[str]] = None
@@ -101,14 +106,17 @@ ALL_LED_INDICES: Tuple[int, ...] = (
 )
 ALL_LED_BYTES = bytes(ALL_LED_INDICES)
 
+GHELPER_CONFIG_PATH = os.path.join(os.environ.get("APPDATA", ""), "GHelper", "config.json")
 
-def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float]:
-    """Read aura_color and audio_decay from G-Helper's config.json to stay in sync."""
+
+def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float, float]:
+    """Read aura_color, audio_decay, and mtime from G-Helper's config.json."""
     base_rgb = (255, 255, 255)
     decay = 0.70
-    cfg_path = os.path.join(os.environ.get("APPDATA", ""), "GHelper", "config.json")
+    mtime = 0.0
     try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
+        mtime = os.path.getmtime(GHELPER_CONFIG_PATH)
+        with open(GHELPER_CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         if "aura_color" in cfg:
             argb = int(cfg["aura_color"]) & 0xFFFFFFFF
@@ -117,7 +125,27 @@ def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float]:
             decay = max(0.1, min(0.95, float(cfg["audio_decay"]) / 100.0))
     except Exception:
         pass
-    return base_rgb, decay
+    return base_rgb, decay, mtime
+
+
+def _path_contains(path, token: str) -> bool:
+    if isinstance(path, bytes):
+        return token.encode() in path
+    return token in str(path)
+
+
+# ---------------------------------------------------------------------------
+# Live Windows Default Audio Endpoint ID (bypasses PortAudio's cached list)
+# ---------------------------------------------------------------------------
+def get_default_render_endpoint_id() -> Optional[str]:
+    """Query Windows Core Audio directly for the current default output device ID."""
+    try:
+        from pycaw.pycaw import AudioUtilities
+
+        speakers = AudioUtilities.GetSpeakers()
+        return getattr(speakers, "id", None)
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -129,10 +157,8 @@ def _find_wired_path() -> Optional[bytes]:
     for d in hid.enumerate(WIRED_VID, WIRED_PID):
         if d.get("usage_page") == WIRED_USAGE_PAGE:
             p = d["path"]
-            if isinstance(p, bytes) and b"Col06" in p:
+            if _path_contains(p, "Col06"):
                 return p
-            if isinstance(p, str) and "Col06" in p:
-                return p.encode()
             fallback = p
     return fallback
 
@@ -149,12 +175,13 @@ def _find_dongle_path() -> Optional[bytes]:
 
 
 class AulaF99Keyboard:
-    """Auto-detects Wired USB (30 FPS + RAM lightbar speed) or 2.4GHz Wireless (20 FPS)."""
+    """Auto-detects & hot-switches Wired USB (30 FPS) and 2.4GHz Wireless (20 FPS)."""
 
     def __init__(self) -> None:
         self._dev: Optional[hid.device] = None
         self.mode: Optional[str] = None  # "wired" or "wireless"
         self._last_state: Optional[Tuple[int, int, int, int]] = None  # (r, g, b, lb_speed)
+        self._last_boost_ts = 0.0
         self._wired_buf = bytearray(520)
         self._wired_buf[0] = WIRED_REPORT_ID
         self._wired_buf[1] = WIRED_CMD_LIVE_RGB
@@ -170,7 +197,6 @@ class AulaF99Keyboard:
         if self._dev is not None:
             return True
 
-        # Prefer Wired USB when plugged in (single <2 ms packet + RAM lightbar speed control)
         wired_path = _find_wired_path()
         if wired_path is not None:
             try:
@@ -200,6 +226,14 @@ class AulaF99Keyboard:
 
         return False
 
+    def check_wired_hotswitch(self) -> bool:
+        """If currently wireless and USB-C cable is plugged in, hot-switch to wired."""
+        if self.mode == "wireless" and _find_wired_path() is not None:
+            log.info("Wired USB-C detected — hot-switching from 2.4GHz to Wired mode.")
+            self.close()
+            return self.open()
+        return False
+
     def close(self) -> None:
         if self._dev is not None:
             try:
@@ -209,6 +243,13 @@ class AulaF99Keyboard:
             self._dev = None
             self.mode = None
             self._last_state = None
+
+    def _write_checked(self, pkt: List[int]) -> None:
+        assert self._dev is not None
+        res = self._dev.write(pkt)
+        if res < 0:
+            self.close()
+            raise OSError(f"HID write failed (returned {res})")
 
     def _send_wireless_0x88(self, payload: bytes) -> None:
         assert self._dev is not None
@@ -220,7 +261,7 @@ class AulaF99Keyboard:
             body = list(chunk) + [0x00] * (CHUNK_PAYLOAD_SIZE - length)
             pkt = header + body
             pkt.append(sum(pkt) & 0xFF)
-            self._dev.write(pkt)
+            self._write_checked(pkt)
             if pkt_idx < total_chunks - 1:
                 time.sleep(INTER_PACKET_DELAY_S)
         try:
@@ -235,9 +276,11 @@ class AulaF99Keyboard:
         buf = self._wired_buf
         buf[6] = 0x7A
         buf[7] = max(1, min(6, lb_speed))
-        # Fast-fill all 126 LED slots (bytes 8..385) with uniform (r, g, b)
         buf[8:386] = bytes((r, g, b)) * 126
-        self._dev.send_feature_report(bytes(buf))
+        res = self._dev.send_feature_report(bytes(buf))
+        if res < 0:
+            self.close()
+            raise OSError(f"HID send_feature_report failed (returned {res})")
 
     def send_solid(
         self,
@@ -245,16 +288,20 @@ class AulaF99Keyboard:
         lightbar_speed: int = 1,
         force: bool = False,
     ) -> None:
-        """Send uniform color (+ wired lightbar speed 1..6), skipping tiny-delta frames."""
+        """Send uniform color (+ lightbar bass boost), checking hidapi -1 errors."""
         if self._dev is None and not self.open():
             return
 
         r = max(0, min(255, int(rgb[0])))
         g = max(0, min(255, int(rgb[1])))
         b = max(0, min(255, int(rgb[2])))
-        lb = max(1, min(6, int(lightbar_speed)))
-        state = (r, g, b, lb)
+        # In wireless mode only binary boost (4 vs 1) is meaningful, preventing useless 1<->2 frames
+        if self.mode == "wired":
+            lb = max(1, min(6, int(lightbar_speed)))
+        else:
+            lb = 4 if (lightbar_speed >= 4 and (r, g, b) != (0, 0, 0)) else 1
 
+        state = (r, g, b, lb)
         threshold = WIRED_RGB_THRESHOLD if self.mode == "wired" else WIRELESS_RGB_THRESHOLD
         if not force and self._last_state is not None:
             lr, lg, lb_c, l_spd = self._last_state
@@ -270,11 +317,12 @@ class AulaF99Keyboard:
         if self.mode == "wired":
             self._send_wired_0x08(r, g, b, lb)
         else:
-            # On heavy bass drops over 2.4GHz, send 1-chunk sub=0x4 volatile lightbar speed+brightness boost
-            if lb >= 4:
+            now = time.monotonic()
+            if lb >= 4 and (now - self._last_boost_ts >= WIRELESS_BOOST_COOLDOWN_S):
                 pkt = [REPORT_ID, CMD_LIVE_RGB, 0x01, 0x00, 0x45, r, g, b, 0x01, ALL_LED_INDICES[0]] + [0x00] * 9
                 pkt.append(sum(pkt) & 0xFF)
-                self._dev.write(pkt)
+                self._write_checked(pkt)
+                self._last_boost_ts = now
                 time.sleep(INTER_PACKET_DELAY_S)
             if (r, g, b) == (0, 0, 0):
                 payload = bytes((0, 0, 0, 1, ALL_LED_INDICES[0]))
@@ -286,14 +334,35 @@ class AulaF99Keyboard:
 
 
 # ---------------------------------------------------------------------------
-# Logitech G102 LIGHTSYNC Transport (0x046D:0xC092, HID++ 2.0 Feature 0x0E)
+# Logitech G102 LIGHTSYNC Transport (0x046D:0xC092, HID++ 2.0 Feature 0x8071)
 # ---------------------------------------------------------------------------
 class LogitechG102:
     """Drives the Logitech G102 LIGHTSYNC in a single 20-byte HID++ 2.0 packet (<1 ms)."""
 
     def __init__(self) -> None:
         self._dev: Optional[hid.device] = None
+        self._feat_idx: int = G102_FALLBACK_RGB_FEATURE_IDX
         self._last_rgb: Optional[Tuple[int, int, int]] = None
+
+    def _query_rgb_feature_index(self, dev: hid.device) -> int:
+        """Query HID++ 2.0 Root (0x0000) for RGB Effects feature 0x8071."""
+        try:
+            dev.set_nonblocking(False)
+            while dev.read(20, timeout_ms=10):
+                pass
+            pkt = [0x11, 0xFF, 0x00, 0x0A, 0x80, 0x71] + [0x00] * 14
+            if dev.write(pkt) >= 0:
+                rx = dev.read(20, timeout_ms=150)
+                if len(rx) >= 5 and rx[0] == 0x11 and rx[2] == 0x00 and rx[4] != 0:
+                    return int(rx[4])
+        except Exception:
+            pass
+        finally:
+            try:
+                dev.set_nonblocking(True)
+            except Exception:
+                pass
+        return G102_FALLBACK_RGB_FEATURE_IDX
 
     def open(self) -> bool:
         if self._dev is not None:
@@ -308,6 +377,7 @@ class LogitechG102:
         try:
             dev = hid.device()
             dev.open_path(path)
+            self._feat_idx = self._query_rgb_feature_index(dev)
             dev.set_nonblocking(True)
             self._dev = dev
             self._last_rgb = None
@@ -334,10 +404,15 @@ class LogitechG102:
         if self._dev is None and not self.open():
             return
         assert self._dev is not None
-        pkt = [0x11, 0xFF, G102_RGB_FEATURE_IDX, 0x1A, 0x00, 0x01, r, g, b] + [0x00] * 11
+        pkt = [0x11, 0xFF, self._feat_idx, 0x1A, 0x00, 0x01, r, g, b] + [0x00] * 11
         try:
-            self._dev.write(pkt)
+            res = self._dev.write(pkt)
+            if res < 0:
+                self.close()
+                return
             self._last_rgb = color
+            while self._dev.read(20):
+                pass
         except Exception:
             self.close()
 
@@ -348,12 +423,13 @@ class LogitechG102:
 class GHelperSingleZoneSpectrum:
     """
     Ports G-Helper's exact single-zone AudioSpectrum (ASUS TUF A15 1:1 sync)
-    plus a sub-bass/kick detector (40-140 Hz) to modulate the wired lightbar
-    breathing speed (buf[7] = 0x01..0x06) on bass drops.
+    plus a warmup-gated sub-bass detector (40-140 Hz) for lightbar bass boosts.
     """
 
     BANDS = 8
     FFT_SIZE = 2048
+    BASS_WARMUP_FRAMES = 20
+    BASS_FLOOR = 0.015  # Prevents quiet chimes/noise from falsely triggering max speed
 
     def __init__(
         self,
@@ -365,11 +441,9 @@ class GHelperSingleZoneSpectrum:
         self.base_hue, _, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in base_color))
         self.decay = decay
 
-        # Exact G-Helper 1 ms window zero-padded to next power of 2 (e.g. 48 -> 64)
         self.gh_samples = max(16, sample_rate // 1000)
         self.gh_fft_size = 1 << (self.gh_samples - 1).bit_length()
 
-        # 2048-sample Hann FFT sub-bass mask (40 Hz - 140 Hz) for punchy bass-drop detection
         self.bass_window = np.hanning(self.FFT_SIZE).astype(np.float32)
         freqs = np.fft.rfftfreq(self.FFT_SIZE, d=1.0 / sample_rate)
         self.bass_mask = (freqs >= 40.0) & (freqs <= 140.0)
@@ -383,13 +457,17 @@ class GHelperSingleZoneSpectrum:
         self.smoothed_hue = self.base_hue
         self._last_time = time.monotonic()
 
+    def update_settings(self, base_color: Tuple[int, int, int], decay: float) -> None:
+        self.base_hue, _, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in base_color))
+        self.decay = decay
+
     def process(self, samples: np.ndarray) -> Tuple[Tuple[int, int, int], int]:
         """Return ((R, G, B), lightbar_speed_1_to_6)."""
         now = time.monotonic()
         dt = max(0.005, min(0.2, now - self._last_time))
         self._last_time = now
 
-        # 1. Exact G-Helper 64-pt linear FFT (bins 0..7) for 1:1 TUF laptop color sync
+        # 1. Exact G-Helper 64-pt linear FFT (bins 0..7)
         padded = np.zeros(self.gh_fft_size, dtype=np.float64)
         tail = samples[-self.gh_samples :]
         padded[: len(tail)] = tail
@@ -403,7 +481,6 @@ class GHelperSingleZoneSpectrum:
             if val > peak:
                 peak = val
 
-        # Rolling 90th-percentile scale (don't flush with zeros during silence)
         if peak > 0.01:
             self.maxes.append(peak)
             if len(self.maxes) > 100:
@@ -426,13 +503,19 @@ class GHelperSingleZoneSpectrum:
                     dominant = i
             target_hue = (self.base_hue + (dominant - 1) / (self.BANDS - 2) * (2.0 / 3.0)) % 1.0
             keep = 0.6 ** (dt / 0.05)
-            self.smoothed_hue = self.smoothed_hue * keep + target_hue * (1.0 - keep)
+            if self.base_hue <= 0.05:
+                # Exact G-Helper linear EMA for white/red base (no magenta wrap)
+                self.smoothed_hue = self.smoothed_hue * keep + target_hue * (1.0 - keep)
+            else:
+                # Shortest-arc circular lerp for blue/magenta base colors
+                diff = (target_hue - self.smoothed_hue + 0.5) % 1.0 - 0.5
+                self.smoothed_hue = (self.smoothed_hue + diff * (1.0 - keep)) % 1.0
 
         r, g, b = colorsys.hsv_to_rgb(self.smoothed_hue % 1.0, 1.0, curved_v)
         cr, cg, cb = SPECTRUM_RGB_CALIBRATION
         rgb = (int(r * 255 * cr), int(g * 255 * cg), int(b * 255 * cb))
 
-        # 2. Sub-bass (40-140 Hz) punch detector -> wired lightbar speed 1..6
+        # 2. Warmup- & floor-gated sub-bass (40-140 Hz) punch detector -> lightbar speed 1..6
         lb_speed = 1
         if len(samples) >= self.FFT_SIZE and peak > 0.01:
             bass_spec = np.abs(np.fft.rfft(samples[-self.FFT_SIZE :] * self.bass_window)) / (self.FFT_SIZE / 2.0)
@@ -440,18 +523,19 @@ class GHelperSingleZoneSpectrum:
             self.bass_maxes.append(bass_val)
             if len(self.bass_maxes) > 120:
                 self.bass_maxes.pop(0)
-            bass_scale = max(1e-4, sorted(self.bass_maxes, reverse=True)[len(self.bass_maxes) // 10])
+            bass_scale = max(
+                self.BASS_FLOOR,
+                sorted(self.bass_maxes, reverse=True)[len(self.bass_maxes) // 10],
+            )
             self.bass_env = max(self.bass_env * (0.65 ** (dt / 0.05)), bass_val)
-            bass_ratio = min(1.0, self.bass_env / bass_scale)
-            # Map quiet -> 1x, mid-bass -> 2x, bass drops -> 3x..6x pulse speed
-            if bass_ratio >= 0.85:
-                lb_speed = 6
-            elif bass_ratio >= 0.72:
-                lb_speed = 4
-            elif bass_ratio >= 0.58:
-                lb_speed = 2
-            else:
-                lb_speed = 1
+            if len(self.bass_maxes) >= self.BASS_WARMUP_FRAMES and self.bass_env > self.BASS_FLOOR:
+                bass_ratio = min(1.0, self.bass_env / bass_scale)
+                if bass_ratio >= 0.85:
+                    lb_speed = 6
+                elif bass_ratio >= 0.72:
+                    lb_speed = 4
+                elif bass_ratio >= 0.58:
+                    lb_speed = 2
         else:
             self.bass_env *= 0.65 ** (dt / 0.05)
 
@@ -486,12 +570,32 @@ def is_whitelisted_audio_playing() -> bool:
     return False
 
 
+def _find_loopback_device(pa, wasapi_info) -> Optional[dict]:
+    """Robustly locate the WASAPI loopback device matching the default output."""
+    default_out = pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+    if default_out.get("isLoopbackDevice") and int(default_out.get("maxInputChannels", 0)) > 0:
+        return default_out
+
+    target_name = default_out["name"]
+    exact_target = f"{target_name} [Loopback]"
+    fallback = None
+    for lb in pa.get_loopback_device_info_generator():
+        if int(lb.get("maxInputChannels", 0)) <= 0:
+            continue
+        if lb["name"] == exact_target:
+            return lb
+        if target_name in lb["name"] and fallback is None:
+            fallback = lb
+    return fallback
+
+
 class VisualizerWorker:
-    """Callback-driven WASAPI loopback + smooth HID loop for F99 Pro (wired/2.4G) + G102."""
+    """Thread-safe, callback-driven WASAPI loopback + live endpoint/USB-C hot-switch."""
 
     def __init__(self, kb: AulaF99Keyboard, mouse: LogitechG102) -> None:
         self.kb = kb
         self.mouse = mouse
+        self._io_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._render_thread: Optional[threading.Thread] = None
         self._policy_thread: Optional[threading.Thread] = None
@@ -515,17 +619,27 @@ class VisualizerWorker:
     def stop(self) -> None:
         self._stop_event.set()
         if self._render_thread is not None:
-            self._render_thread.join(timeout=2.0)
-            self._render_thread = None
+            self._render_thread.join(timeout=3.0)
+            if not self._render_thread.is_alive():
+                self._render_thread = None
         if self._policy_thread is not None:
             self._policy_thread.join(timeout=1.0)
-            self._policy_thread = None
-        if self.mouse.open():
-            self.mouse.send_solid((255, 255, 255), force=True)
-            self.mouse.close()
-        if self.kb.open():
-            self.kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
-            self.kb.close()
+            if not self._policy_thread.is_alive():
+                self._policy_thread = None
+
+        with self._io_lock:
+            try:
+                if self.mouse.open():
+                    self.mouse.send_solid((255, 255, 255), force=True)
+                    self.mouse.close()
+            except Exception as exc:
+                log.warning("G102 restore on stop failed: %s", exc)
+            try:
+                if self.kb.open():
+                    self.kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
+                    self.kb.close()
+            except Exception as exc:
+                log.warning("F99 Pro restore on stop failed: %s", exc)
 
     def _poll_whitelist(self) -> None:
         import comtypes
@@ -542,110 +656,131 @@ class VisualizerWorker:
             comtypes.CoUninitialize()
 
     def _run_audio_and_hid(self) -> None:
+        import comtypes
         import pyaudiowpatch as pyaudio
 
+        comtypes.CoInitialize()
         silence = np.zeros(GHelperSingleZoneSpectrum.FFT_SIZE, dtype=np.float32)
 
-        while not self._stop_event.is_set():
-            pa = None
-            stream = None
-            try:
-                if not self.kb.open():
-                    self._stop_event.wait(1.0)
-                    continue
+        try:
+            while not self._stop_event.is_set():
+                pa = None
+                stream = None
+                try:
+                    with self._io_lock:
+                        if not self.kb.open():
+                            self._stop_event.wait(1.0)
+                            continue
 
-                base_rgb, decay = load_ghelper_settings()
-                pa = pyaudio.PyAudio()
-                wasapi_info = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-                default_out_idx = wasapi_info["defaultOutputDevice"]
-                default_speakers = pa.get_device_info_by_index(default_out_idx)
-                if not default_speakers["isLoopbackDevice"]:
-                    for loopback in pa.get_loopback_device_info_generator():
-                        if default_speakers["name"] in loopback["name"]:
-                            default_speakers = loopback
-                            break
+                    base_rgb, decay, cfg_mtime = load_ghelper_settings()
+                    live_endpoint_id = get_default_render_endpoint_id()
 
-                sample_rate = int(default_speakers["defaultSampleRate"])
-                channels = int(default_speakers["maxInputChannels"])
+                    pa = pyaudio.PyAudio()
+                    wasapi_info = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+                    loopback = _find_loopback_device(pa, wasapi_info)
+                    if loopback is None:
+                        log.warning("No WASAPI loopback device ready; retrying in 0.5s.")
+                        self._stop_event.wait(0.5)
+                        continue
 
-                ring = np.zeros(GHelperSingleZoneSpectrum.FFT_SIZE, dtype=np.float32)
-                ring_lock = threading.Lock()
-                spectrum = GHelperSingleZoneSpectrum(
-                    sample_rate=sample_rate, base_color=base_rgb, decay=decay
-                )
+                    sample_rate = int(loopback["defaultSampleRate"])
+                    channels = int(loopback["maxInputChannels"])
 
-                def audio_callback(in_data, frame_count, time_info, status):
-                    pcm = np.frombuffer(in_data, dtype=np.float32).reshape(-1, channels)[:, 0]
-                    n = len(pcm)
-                    with ring_lock:
-                        if n >= len(ring):
-                            ring[:] = pcm[-len(ring) :]
-                        else:
-                            ring[:-n] = ring[n:]
-                            ring[-n:] = pcm
-                    return (None, pyaudio.paContinue)
+                    ring = np.zeros(GHelperSingleZoneSpectrum.FFT_SIZE, dtype=np.float32)
+                    ring_lock = threading.Lock()
+                    last_cb_ts = [0.0]
+                    spectrum = GHelperSingleZoneSpectrum(
+                        sample_rate=sample_rate, base_color=base_rgb, decay=decay
+                    )
 
-                stream = pa.open(
-                    format=pyaudio.paFloat32,
-                    channels=channels,
-                    rate=sample_rate,
-                    frames_per_buffer=128,
-                    input=True,
-                    input_device_index=default_speakers["index"],
-                    stream_callback=audio_callback,
-                )
-                stream.start_stream()
-                log.info(
-                    "Audio capture started on %r (%d Hz, %d ch) [F99 mode=%s]",
-                    default_speakers["name"],
-                    sample_rate,
-                    channels,
-                    self.kb.mode,
-                )
-
-                last_device_check = time.monotonic()
-                while not self._stop_event.is_set() and stream.is_active():
-                    frame_start = time.monotonic()
-
-                    if frame_start - last_device_check >= 2.5:
-                        cur_out = pa.get_host_api_info_by_type(pyaudio.paWASAPI)["defaultOutputDevice"]
-                        if cur_out != default_out_idx:
-                            break
-                        last_device_check = frame_start
-
-                    if self._whitelist_active:
+                    def audio_callback(in_data, frame_count, time_info, status):
+                        # Stereo/surround downmix so right-panned tracks & LFE aren't dropped
+                        pcm = np.frombuffer(in_data, dtype=np.float32).reshape(-1, channels).mean(axis=1)
+                        n = len(pcm)
                         with ring_lock:
-                            snap = ring.copy()
-                        rgb, lb_speed = spectrum.process(snap)
-                    else:
-                        rgb, lb_speed = spectrum.process(silence)
+                            if n >= len(ring):
+                                ring[:] = pcm[-len(ring) :]
+                            else:
+                                ring[:-n] = ring[n:]
+                                ring[-n:] = pcm
+                            last_cb_ts[0] = time.monotonic()
+                        return (None, pyaudio.paContinue)
 
-                    self.mouse.send_solid(rgb)
-                    try:
-                        self.kb.send_solid(rgb, lightbar_speed=lb_speed)
-                    except Exception:
-                        self.kb.close()
-                        break
+                    stream = pa.open(
+                        format=pyaudio.paFloat32,
+                        channels=channels,
+                        rate=sample_rate,
+                        frames_per_buffer=128,
+                        input=True,
+                        input_device_index=loopback["index"],
+                        stream_callback=audio_callback,
+                    )
+                    stream.start_stream()
+                    log.info(
+                        "Audio capture started on %r (%d Hz, %d ch) [F99 mode=%s]",
+                        loopback["name"],
+                        sample_rate,
+                        channels,
+                        self.kb.mode,
+                    )
 
-                    elapsed = time.monotonic() - frame_start
-                    sleep_s = self.kb.frame_interval_s - elapsed
-                    if sleep_s > 0:
-                        self._stop_event.wait(sleep_s)
-            except Exception as exc:
-                log.exception("Audio/HID loop error: %s", exc)
-                self._stop_event.wait(0.5)
-            finally:
-                if stream is not None:
-                    try:
-                        stream.stop_stream()
-                        stream.close()
-                    except Exception:
-                        pass
-                if pa is not None:
-                    try:
-                        pa.terminate()
-                    except Exception:
-                        pass
+                    last_env_check = time.monotonic()
+                    while not self._stop_event.is_set() and stream.is_active():
+                        frame_start = time.monotonic()
+
+                        # Periodically detect: (1) live Windows default output switch (BT/Speakers),
+                        # (2) USB-C hot-plug while wireless, (3) G-Helper config.json changes
+                        if frame_start - last_env_check >= 1.5:
+                            last_env_check = frame_start
+                            cur_ep = get_default_render_endpoint_id()
+                            if cur_ep is not None and cur_ep != live_endpoint_id:
+                                log.info("Default audio output changed -> reopening WASAPI loopback.")
+                                break
+                            with self._io_lock:
+                                self.kb.check_wired_hotswitch()
+                            new_rgb, new_decay, new_mtime = load_ghelper_settings()
+                            if new_mtime and new_mtime != cfg_mtime:
+                                spectrum.update_settings(new_rgb, new_decay)
+                                cfg_mtime = new_mtime
+
+                        if self._whitelist_active:
+                            with ring_lock:
+                                is_stale = (frame_start - last_cb_ts[0]) > AUDIO_STALE_TIMEOUT_S
+                                snap = silence if is_stale else ring.copy()
+                            rgb, lb_speed = spectrum.process(snap)
+                        else:
+                            rgb, lb_speed = spectrum.process(silence)
+
+                        with self._io_lock:
+                            self.mouse.send_solid(rgb)
+                            try:
+                                self.kb.send_solid(rgb, lightbar_speed=lb_speed)
+                            except Exception as exc:
+                                log.warning("F99 Pro I/O error (%s) -> reconnecting.", exc)
+                                self.kb.close()
+                                break
+
+                        elapsed = time.monotonic() - frame_start
+                        sleep_s = self.kb.frame_interval_s - elapsed
+                        if sleep_s > 0:
+                            self._stop_event.wait(sleep_s)
+                except Exception as exc:
+                    log.exception("Audio/HID loop error: %s", exc)
+                    self._stop_event.wait(0.5)
+                finally:
+                    if stream is not None:
+                        try:
+                            stream.stop_stream()
+                            stream.close()
+                        except Exception:
+                            pass
+                    if pa is not None:
+                        try:
+                            pa.terminate()
+                        except Exception:
+                            pass
+        finally:
+            comtypes.CoUninitialize()
 
 
 # ---------------------------------------------------------------------------
@@ -686,7 +821,6 @@ def main() -> int:
         run_test_pulse(2.0)
         return 0
 
-    # Single-instance guard
     kernel32 = ctypes.windll.kernel32
     _mutex = kernel32.CreateMutexW(None, False, "Local\\AulaF99GHelperSingleton")
     if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
@@ -697,12 +831,18 @@ def main() -> int:
     worker = VisualizerWorker(kb, mouse)
 
     # Default state on startup: OFF (static white on F99 Pro & G102, HID handles closed, audio paused)
-    if mouse.open():
-        mouse.send_solid((255, 255, 255), force=True)
-        mouse.close()
-    if kb.open():
-        kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
-        kb.close()
+    try:
+        if mouse.open():
+            mouse.send_solid((255, 255, 255), force=True)
+            mouse.close()
+    except Exception as exc:
+        log.warning("G102 startup static-white failed: %s", exc)
+    try:
+        if kb.open():
+            kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
+            kb.close()
+    except Exception as exc:
+        log.warning("F99 Pro startup static-white failed: %s", exc)
 
     user32 = ctypes.windll.user32
     if not user32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_F12):
