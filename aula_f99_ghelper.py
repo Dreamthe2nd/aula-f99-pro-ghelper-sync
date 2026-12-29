@@ -109,10 +109,11 @@ ALL_LED_BYTES = bytes(ALL_LED_INDICES)
 GHELPER_CONFIG_PATH = os.path.join(os.environ.get("APPDATA", ""), "GHelper", "config.json")
 
 
-def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float, float]:
-    """Read aura_color, audio_decay, and mtime from G-Helper's config.json."""
+def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float, int, float]:
+    """Read aura_color, audio_decay, aura_mode (26=Spectrum, 27=Pulse), and mtime from G-Helper."""
     base_rgb = (255, 255, 255)
     decay = 0.70
+    aura_mode = 26
     mtime = 0.0
     try:
         mtime = os.path.getmtime(GHELPER_CONFIG_PATH)
@@ -123,9 +124,11 @@ def load_ghelper_settings() -> Tuple[Tuple[int, int, int], float, float]:
             base_rgb = ((argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF)
         if "audio_decay" in cfg:
             decay = max(0.1, min(0.95, float(cfg["audio_decay"]) / 100.0))
+        if "aura_mode" in cfg:
+            aura_mode = int(cfg["aura_mode"])
     except Exception:
         pass
-    return base_rgb, decay, mtime
+    return base_rgb, decay, aura_mode, mtime
 
 
 def _path_contains(path, token: str) -> bool:
@@ -436,10 +439,13 @@ class GHelperSingleZoneSpectrum:
         sample_rate: int = 48000,
         base_color: Tuple[int, int, int] = (255, 255, 255),
         decay: float = 0.70,
+        aura_mode: int = 26,
     ) -> None:
         self.sample_rate = sample_rate
+        self.base_color = base_color
         self.base_hue, _, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in base_color))
         self.decay = decay
+        self.aura_mode = aura_mode
 
         self.gh_samples = max(16, sample_rate // 1000)
         self.gh_fft_size = 1 << (self.gh_samples - 1).bit_length()
@@ -457,9 +463,11 @@ class GHelperSingleZoneSpectrum:
         self.smoothed_hue = self.base_hue
         self._last_time = time.monotonic()
 
-    def update_settings(self, base_color: Tuple[int, int, int], decay: float) -> None:
+    def update_settings(self, base_color: Tuple[int, int, int], decay: float, aura_mode: int) -> None:
+        self.base_color = base_color
         self.base_hue, _, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in base_color))
         self.decay = decay
+        self.aura_mode = aura_mode
 
     def process(self, samples: np.ndarray) -> Tuple[Tuple[int, int, int], int]:
         """Return ((R, G, B), lightbar_speed_1_to_6)."""
@@ -481,7 +489,7 @@ class GHelperSingleZoneSpectrum:
             if val > peak:
                 peak = val
 
-        if peak > 0.01:
+        if peak > 0.2:
             self.maxes.append(peak)
             if len(self.maxes) > 100:
                 self.maxes.pop(0)
@@ -489,31 +497,34 @@ class GHelperSingleZoneSpectrum:
             self.scale = max(1.0, sorted_maxes[len(sorted_maxes) // 10])
 
         step_decay = self.decay ** (dt / 0.05)
-        self.envelope = max(self.envelope * step_decay, peak)
+        self.envelope = max(self.envelope * step_decay, peak if peak > 0.2 else 0.0)
         brightness = min(1.0, self.envelope / self.scale)
         curved_v = brightness * brightness * brightness
 
-        if peak > self.scale * 0.3:
-            dominant = 1
-            dominant_weighted = self.bars[1]
-            for i in range(2, self.BANDS):
-                w = self.bars[i] * (1.0 + (i - 1) * 0.15)
-                if w > dominant_weighted:
-                    dominant_weighted = w
-                    dominant = i
-            target_hue = (self.base_hue + (dominant - 1) / (self.BANDS - 2) * (2.0 / 3.0)) % 1.0
-            keep = 0.6 ** (dt / 0.05)
-            if self.base_hue <= 0.05:
-                # Exact G-Helper linear EMA for white/red base (no magenta wrap)
-                self.smoothed_hue = self.smoothed_hue * keep + target_hue * (1.0 - keep)
-            else:
-                # Shortest-arc circular lerp for blue/magenta base colors
-                diff = (target_hue - self.smoothed_hue + 0.5) % 1.0 - 0.5
-                self.smoothed_hue = (self.smoothed_hue + diff * (1.0 - keep)) % 1.0
-
-        r, g, b = colorsys.hsv_to_rgb(self.smoothed_hue % 1.0, 1.0, curved_v)
         cr, cg, cb = SPECTRUM_RGB_CALIBRATION
-        rgb = (int(r * 255 * cr), int(g * 255 * cg), int(b * 255 * cb))
+        if self.aura_mode == 27:
+            # G-Helper AuraMode.AUDIOPULSE: pulse exact aura_color by curvedBrightness
+            br, bg, bb = self.base_color
+            rgb = (int(br * curved_v * cr), int(bg * curved_v * cg), int(bb * curved_v * cb))
+        else:
+            if peak > self.scale * 0.3:
+                dominant = 1
+                dominant_weighted = self.bars[1]
+                for i in range(2, self.BANDS):
+                    w = self.bars[i] * (1.0 + (i - 1) * 0.15)
+                    if w > dominant_weighted:
+                        dominant_weighted = w
+                        dominant = i
+                target_hue = (self.base_hue + (dominant - 1) / (self.BANDS - 2) * (2.0 / 3.0)) % 1.0
+                keep = 0.6 ** (dt / 0.05)
+                if self.base_hue <= 0.05:
+                    self.smoothed_hue = self.smoothed_hue * keep + target_hue * (1.0 - keep)
+                else:
+                    diff = (target_hue - self.smoothed_hue + 0.5) % 1.0 - 0.5
+                    self.smoothed_hue = (self.smoothed_hue + diff * (1.0 - keep)) % 1.0
+
+            r, g, b = colorsys.hsv_to_rgb(self.smoothed_hue % 1.0, 1.0, curved_v)
+            rgb = (int(r * 255 * cr), int(g * 255 * cg), int(b * 255 * cb))
 
         # 2. Warmup- & floor-gated sub-bass (40-140 Hz) punch detector -> lightbar speed 1..6
         lb_speed = 1
@@ -672,7 +683,7 @@ class VisualizerWorker:
                             self._stop_event.wait(1.0)
                             continue
 
-                    base_rgb, decay, cfg_mtime = load_ghelper_settings()
+                    base_rgb, decay, aura_mode, cfg_mtime = load_ghelper_settings()
                     live_endpoint_id = get_default_render_endpoint_id()
 
                     pa = pyaudio.PyAudio()
@@ -690,7 +701,7 @@ class VisualizerWorker:
                     ring_lock = threading.Lock()
                     last_cb_ts = [0.0]
                     spectrum = GHelperSingleZoneSpectrum(
-                        sample_rate=sample_rate, base_color=base_rgb, decay=decay
+                        sample_rate=sample_rate, base_color=base_rgb, decay=decay, aura_mode=aura_mode
                     )
 
                     def audio_callback(in_data, frame_count, time_info, status):
@@ -738,9 +749,9 @@ class VisualizerWorker:
                                 break
                             with self._io_lock:
                                 self.kb.check_wired_hotswitch()
-                            new_rgb, new_decay, new_mtime = load_ghelper_settings()
+                            new_rgb, new_decay, new_mode, new_mtime = load_ghelper_settings()
                             if new_mtime and new_mtime != cfg_mtime:
-                                spectrum.update_settings(new_rgb, new_decay)
+                                spectrum.update_settings(new_rgb, new_decay, new_mode)
                                 cfg_mtime = new_mtime
 
                         if self._whitelist_active:
