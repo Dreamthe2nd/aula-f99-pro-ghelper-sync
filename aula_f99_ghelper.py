@@ -1,16 +1,16 @@
 """
-AULA F99 Pro (Wired USB + 2.4GHz Wireless) & Logitech G102 G-Helper Audio Visualizer
-------------------------------------------------------------------------------------
-Syncs a single-color G-Helper AudioSpectrum (DominantColor) to:
-  - AULA F99 Pro (Auto-detects & hot-switches Wired USB 0x258A:0x010C via 0x08 RAM
-    stream at 30 FPS with volatile RAM lightbar bass-speed modulation buf[7]=1..6,
-    OR 2.4GHz wireless dongle 0x3554:0xFA09 via 0x88 at RF-safe 20 FPS with
-    cooldown-gated sub=0x4 lightbar boost)
-  - Logitech G102 LIGHTSYNC (0x046D:0xC092 via HID++ 2.0 feature 0x8071)
+AULA F99 Pro (Wired USB + 2.4GHz Wireless) — G-Helper Audio Visualizer Sync
+---------------------------------------------------------------------------
+Syncs G-Helper's single-zone AudioSpectrum (aura_mode=26) & AudioPulse (aura_mode=27)
+to the AULA F99 Pro:
+  - Auto-detects & hot-switches Wired USB 0x258A:0x010C via 0x08 RAM stream at 30 FPS
+    with volatile RAM lightbar bass-speed modulation (buf[7]=1..6)
+  - OR 2.4GHz wireless dongle 0x3554:0xFA09 via 0x88 at RF-safe 20 FPS with
+    cooldown-gated sub=0x4 lightbar boost
 
 Global Hotkeys: Ctrl+Alt+Shift+F12 AND native Calc key (VK_LAUNCH_APP2)
-  - Toggle ON : Stream live G-Helper AudioSpectrum
-  - Toggle OFF: Static white (255, 255, 255), close HID handles, pause audio (~0% CPU)
+  - Toggle ON : Stream live G-Helper AudioSpectrum / AudioPulse
+  - Toggle OFF: Static white (255, 255, 255), close HID handle, pause audio (~0% CPU)
 """
 
 from __future__ import annotations
@@ -61,13 +61,6 @@ INTER_PACKET_DELAY_S = 0.004  # 4.0 ms/chunk (~28 ms/frame; leaves 22 ms free RF
 WIRELESS_MAX_FPS = 20.0
 WIRELESS_RGB_THRESHOLD = 6
 WIRELESS_BOOST_COOLDOWN_S = 0.25  # Prevent sub=0x4 from exceeding RF airtime budget
-
-# Logitech G102 LIGHTSYNC (HID++ 2.0, RGB Effects feature 0x8071)
-G102_VID = 0x046D
-G102_PID = 0xC092
-G102_USAGE_PAGE = 0xFF00
-G102_USAGE = 0x0002
-G102_FALLBACK_RGB_FEATURE_IDX = 0x0E
 
 # Per-channel LED color-balance (1.0, 1.0, 1.0 = exact un-tinted G-Helper RGB)
 SPECTRUM_RGB_CALIBRATION = (1.0, 1.0, 1.0)
@@ -337,90 +330,6 @@ class AulaF99Keyboard:
 
 
 # ---------------------------------------------------------------------------
-# Logitech G102 LIGHTSYNC Transport (0x046D:0xC092, HID++ 2.0 Feature 0x8071)
-# ---------------------------------------------------------------------------
-class LogitechG102:
-    """Drives the Logitech G102 LIGHTSYNC in a single 20-byte HID++ 2.0 packet (<1 ms)."""
-
-    def __init__(self) -> None:
-        self._dev: Optional[hid.device] = None
-        self._feat_idx: int = G102_FALLBACK_RGB_FEATURE_IDX
-        self._last_rgb: Optional[Tuple[int, int, int]] = None
-
-    def _query_rgb_feature_index(self, dev: hid.device) -> int:
-        """Query HID++ 2.0 Root (0x0000) for RGB Effects feature 0x8071."""
-        try:
-            dev.set_nonblocking(False)
-            while dev.read(20, timeout_ms=10):
-                pass
-            pkt = [0x11, 0xFF, 0x00, 0x0A, 0x80, 0x71] + [0x00] * 14
-            if dev.write(pkt) >= 0:
-                rx = dev.read(20, timeout_ms=150)
-                if len(rx) >= 5 and rx[0] == 0x11 and rx[2] == 0x00 and rx[4] != 0:
-                    return int(rx[4])
-        except Exception:
-            pass
-        finally:
-            try:
-                dev.set_nonblocking(True)
-            except Exception:
-                pass
-        return G102_FALLBACK_RGB_FEATURE_IDX
-
-    def open(self) -> bool:
-        if self._dev is not None:
-            return True
-        path = None
-        for d in hid.enumerate(G102_VID, G102_PID):
-            if d.get("usage_page") == G102_USAGE_PAGE and d.get("usage") == G102_USAGE:
-                path = d["path"]
-                break
-        if path is None:
-            return False
-        try:
-            dev = hid.device()
-            dev.open_path(path)
-            self._feat_idx = self._query_rgb_feature_index(dev)
-            dev.set_nonblocking(True)
-            self._dev = dev
-            self._last_rgb = None
-            return True
-        except Exception:
-            return False
-
-    def close(self) -> None:
-        if self._dev is not None:
-            try:
-                self._dev.close()
-            except Exception:
-                pass
-            self._dev = None
-            self._last_rgb = None
-
-    def send_solid(self, rgb: Tuple[int, int, int], force: bool = False) -> None:
-        r = max(0, min(255, int(rgb[0])))
-        g = max(0, min(255, int(rgb[1])))
-        b = max(0, min(255, int(rgb[2])))
-        color = (r, g, b)
-        if not force and color == self._last_rgb:
-            return
-        if self._dev is None and not self.open():
-            return
-        assert self._dev is not None
-        pkt = [0x11, 0xFF, self._feat_idx, 0x1A, 0x00, 0x01, r, g, b] + [0x00] * 11
-        try:
-            res = self._dev.write(pkt)
-            if res < 0:
-                self.close()
-                return
-            self._last_rgb = color
-            while self._dev.read(20):
-                pass
-        except Exception:
-            self.close()
-
-
-# ---------------------------------------------------------------------------
 # G-Helper Single-Zone AudioSpectrum Math + Bass-Drop Lightbar Speed Envelope
 # ---------------------------------------------------------------------------
 class GHelperSingleZoneSpectrum:
@@ -603,9 +512,8 @@ def _find_loopback_device(pa, wasapi_info) -> Optional[dict]:
 class VisualizerWorker:
     """Thread-safe, callback-driven WASAPI loopback + live endpoint/USB-C hot-switch."""
 
-    def __init__(self, kb: AulaF99Keyboard, mouse: LogitechG102) -> None:
+    def __init__(self, kb: AulaF99Keyboard) -> None:
         self.kb = kb
-        self.mouse = mouse
         self._io_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._render_thread: Optional[threading.Thread] = None
@@ -639,12 +547,6 @@ class VisualizerWorker:
                 self._policy_thread = None
 
         with self._io_lock:
-            try:
-                if self.mouse.open():
-                    self.mouse.send_solid((255, 255, 255), force=True)
-                    self.mouse.close()
-            except Exception as exc:
-                log.warning("G102 restore on stop failed: %s", exc)
             try:
                 if self.kb.open():
                     self.kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
@@ -763,7 +665,6 @@ class VisualizerWorker:
                             rgb, lb_speed = spectrum.process(silence)
 
                         with self._io_lock:
-                            self.mouse.send_solid(rgb)
                             try:
                                 self.kb.send_solid(rgb, lightbar_speed=lb_speed)
                             except Exception as exc:
@@ -838,16 +739,9 @@ def main() -> int:
         return 0
 
     kb = AulaF99Keyboard()
-    mouse = LogitechG102()
-    worker = VisualizerWorker(kb, mouse)
+    worker = VisualizerWorker(kb)
 
-    # Default state on startup: OFF (static white on F99 Pro & G102, HID handles closed, audio paused)
-    try:
-        if mouse.open():
-            mouse.send_solid((255, 255, 255), force=True)
-            mouse.close()
-    except Exception as exc:
-        log.warning("G102 startup static-white failed: %s", exc)
+    # Default state on startup: OFF (static white on F99 Pro, HID handle closed, audio paused)
     try:
         if kb.open():
             kb.send_solid((255, 255, 255), lightbar_speed=1, force=True)
